@@ -26,11 +26,17 @@ impl Database {
         Ok(db)
     }
 
+    /// `synchronous=FULL`: a committed write survives power loss, not just a process crash.
     pub fn connect(&self) -> rusqlite::Result<Connection> {
+        self.connect_with("FULL")
+    }
+
+    /// `NORMAL` in WAL mode survives process crashes but may lose the last commits on power
+    /// loss. Used for high-rate, low-value writes (the per-frame journal) to avoid an fsync each.
+    pub fn connect_with(&self, synchronous: &str) -> rusqlite::Result<Connection> {
         let conn = Connection::open(&self.path)?;
         conn.busy_timeout(Duration::from_secs(10))?;
-        // FULL survives power loss, not just process crashes: store devices lose power.
-        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.pragma_update(None, "synchronous", synchronous)?;
         Ok(conn)
     }
 

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, Utc};
 use e2c::cloud_api::{AppState, router};
-use e2c::contracts::{IngestRequest, RawDetection, UploadReceipt};
+use e2c::contracts::{EdgeHeartbeat, IngestRequest, RawDetection, UploadReceipt};
 use e2c::dispatcher::{Dispatcher, DispatcherConfig};
 use e2c::edge_agent::{Clock, EdgeAgent, EdgeConfig, HttpTransport, SplitMix64, Transport, TransportError};
 use e2c::metrics::Metrics;
@@ -136,6 +136,13 @@ impl<T: Transport> Transport for FaultyNetwork<T> {
             Fault::Pass => self.inner.post_event(req, attempt).await,
         }
     }
+
+    async fn heartbeat(&self, hb: &EdgeHeartbeat) -> Result<(), TransportError> {
+        if !self.online.load(Ordering::SeqCst) {
+            return Err(reset());
+        }
+        self.inner.heartbeat(hb).await
+    }
 }
 
 // ---------------------------------------------------------------- cloud harness
@@ -149,9 +156,17 @@ pub struct Cloud {
 
 impl Cloud {
     pub async fn start() -> Self {
+        Self::start_with_tokens(None).await
+    }
+
+    /// Cloud with bearer-token auth: `tokens` maps device token -> tenant.
+    pub async fn start_with_tokens(tokens: Option<&[(&str, &str)]>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let metrics = Arc::new(Metrics::default());
-        let state = AppState::open(dir.path().join("cloud"), metrics.clone()).unwrap();
+        let mut state = AppState::open(dir.path().join("cloud"), metrics.clone()).unwrap();
+        if let Some(t) = tokens {
+            state = state.with_tokens(t.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect());
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let app = router(state.clone());

@@ -2,10 +2,12 @@
 //!
 //! * Fairness: each round visits every tenant with pending work and takes at most
 //!   `per_tenant_quota` rows from it, so a backlogged tenant cannot starve the others.
-//! * Exactly-once effect: queue insert + outbox status flip happen in one transaction, and
-//!   the queue's `(tenant_id, event_id)` key absorbs any redelivery.
+//! * Exactly-once effect: every row transition is conditional on `status = 'PENDING'` and
+//!   happens in one transaction with the queue insert, and the queue's `(tenant_id, event_id)`
+//!   key absorbs any redelivery. Several dispatchers can run at once.
 //! * DLQ is for poison pills only: payloads the consumer cannot process after
-//!   `max_attempts`. Network retries and offline buffering never reach it.
+//!   `max_attempts`. A dependency outage (object storage down) pauses the round instead and
+//!   never counts toward the DLQ. Network retries and offline buffering never reach it either.
 
 use std::sync::Arc;
 
@@ -27,25 +29,44 @@ pub struct DispatcherConfig {
     pub per_tenant_quota: usize,
     pub max_attempts: u32,
     /// Two queue items on the same store/camera/track closer than this are flagged as
-    /// semantic duplicates (a signal of broken event_id generation at the edge).
-    pub semantic_window_ms: i64,
+    /// semantic duplicates (broken event_id generation at the edge). Keep it equal to the
+    /// edge bundle window.
+    pub semantic_window_us: i64,
 }
 
 impl Default for DispatcherConfig {
     fn default() -> Self {
-        Self { per_tenant_quota: 10, max_attempts: 3, semantic_window_ms: 5_000 }
+        Self { per_tenant_quota: 10, max_attempts: 3, semantic_window_us: 5_000_000 }
     }
 }
 
-/// The consumer step: turn a committed payload into a reviewable item.
-/// Verifies the clip end to end; any failure here is a candidate poison pill.
-pub fn build_queue_item(payload: &str, storage: &ObjectStorage) -> Result<InvestigatorQueueItem, String> {
-    let req: IngestRequest = serde_json::from_str(payload).map_err(|e| format!("unparseable payload: {e}"))?;
-    req.validate().map_err(|e| e.to_string())?;
-    let key = storage.key_from_uri(&req.clip_uri).ok_or("clip_uri outside bucket")?;
-    let clip = storage.get(&key).map_err(|e| format!("clip unreadable: {e}"))?;
+/// Why the consumer step failed. Only `Poison` counts toward the DLQ.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConsumerError {
+    /// The payload itself is unprocessable: retrying cannot help.
+    Poison(String),
+    /// A dependency is unavailable: retry later without spending an attempt.
+    Transient(String),
+}
+
+/// The consumer step: turn a committed payload into a reviewable item, verifying the clip
+/// end to end.
+pub fn build_queue_item(payload: &str, storage: &ObjectStorage) -> Result<InvestigatorQueueItem, ConsumerError> {
+    let poison = ConsumerError::Poison;
+    let req: IngestRequest = serde_json::from_str(payload).map_err(|e| poison(format!("unparseable payload: {e}")))?;
+    req.validate().map_err(|e| poison(e.to_string()))?;
+    let key = storage.key_from_uri(&req.clip_uri).ok_or_else(|| poison("clip_uri outside bucket".into()))?;
+    let clip = match storage.get(&key) {
+        Ok(c) => c,
+        // The API verified this object at ingest. If the store itself is unreachable, wait.
+        Err(e) if !storage.is_available() => {
+            return Err(ConsumerError::Transient(format!("object storage unavailable: {e}")));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(poison("clip deleted after ingest".into())),
+        Err(e) => return Err(ConsumerError::Transient(format!("clip unreadable: {e}"))),
+    };
     if hex::encode(Sha256::digest(&clip)) != req.clip_sha256 {
-        return Err("clip checksum mismatch".into());
+        return Err(poison("clip checksum mismatch".into()));
     }
     let b = req.bundle;
     Ok(InvestigatorQueueItem {
@@ -79,15 +100,19 @@ pub struct Dispatcher {
     metrics: Arc<Metrics>,
     pub cfg: DispatcherConfig,
     round: usize,
+    /// Set when the last round stopped early on a dependency outage. Callers back off.
+    pub paused: Option<String>,
 }
 
 impl Dispatcher {
     pub fn new(store: Arc<CloudStore>, storage: ObjectStorage, metrics: Arc<Metrics>, cfg: DispatcherConfig) -> Self {
-        Self { store, storage, metrics, cfg, round: 0 }
+        Self { store, storage, metrics, cfg, round: 0, paused: None }
     }
 
-    /// One fair round across tenants. Returns the number of outbox rows handled.
+    /// One fair round across tenants. Returns the number of rows that made progress
+    /// (dispatched, or a poison attempt recorded). Stops early on a dependency outage.
     pub fn run_once(&mut self) -> Result<usize, StoreError> {
+        self.paused = None;
         let conn = self.store.db.connect()?;
         let mut tenants: Vec<String> = conn
             .prepare("SELECT DISTINCT tenant_id FROM outbox_queue WHERE status = 'PENDING' ORDER BY tenant_id")?
@@ -100,7 +125,7 @@ impl Dispatcher {
         tenants.rotate_left(shift); // nobody is always first
         self.round += 1;
 
-        let mut handled = 0;
+        let mut progressed = 0;
         for tenant in &tenants {
             let batch: Vec<Pending> = conn
                 .prepare(
@@ -112,47 +137,60 @@ impl Dispatcher {
                 })?
                 .collect::<Result<_, _>>()?;
             for row in batch {
-                self.handle(tenant, row)?;
-                handled += 1;
+                match build_queue_item(&row.payload, &self.storage) {
+                    Ok(item) => self.enqueue(tenant, &row, &item)?,
+                    Err(ConsumerError::Poison(reason)) => self.record_poison(tenant, &row, &reason)?,
+                    Err(ConsumerError::Transient(reason)) => {
+                        self.metrics.dispatcher_transient_errors_total.inc(&[]);
+                        warn!(tenant_id = %tenant, event_id = %row.event_id, attempt = row.attempts, error = %reason,
+                              "dependency unavailable, pausing dispatch round");
+                        self.paused = Some(reason);
+                        return Ok(progressed);
+                    }
+                }
+                progressed += 1;
             }
         }
-        Ok(handled)
+        Ok(progressed)
     }
 
-    /// Run rounds until nothing is pending (poison pills either succeed or die within
-    /// `max_attempts` rounds). Returns total rows handled.
+    /// Run rounds until nothing makes progress, a dependency is down, or `max_rounds`.
+    /// Returns total rows that made progress.
     pub fn drain(&mut self, max_rounds: usize) -> Result<usize, StoreError> {
         let mut total = 0;
         for _ in 0..max_rounds {
-            match self.run_once()? {
-                0 => break,
-                n => total += n,
+            let n = self.run_once()?;
+            total += n;
+            if n == 0 || self.paused.is_some() {
+                break;
             }
         }
         Ok(total)
     }
 
-    fn handle(&self, tenant: &str, row: Pending) -> Result<(), StoreError> {
-        match build_queue_item(&row.payload, &self.storage) {
-            Ok(item) => self.enqueue(tenant, &row, &item),
-            Err(reason) => self.record_failure(tenant, &row, &reason),
-        }
-    }
-
     fn enqueue(&self, tenant: &str, row: &Pending, item: &InvestigatorQueueItem) -> Result<(), StoreError> {
-        let (start, end) = (item.started_at.timestamp_millis(), item.ended_at.timestamp_millis());
-        let w = self.cfg.semantic_window_ms;
-        let overlaps: i64 = self.store.db.transaction(|tx| {
+        let (start, end) = (micros(&item.started_at), micros(&item.ended_at));
+        let w = self.cfg.semantic_window_us;
+        let item_json = serde_json::to_string(item)?;
+        let claimed: Option<i64> = self.store.db.transaction(|tx| {
+            // Claim first: if another dispatcher already moved this row, do nothing at all.
+            if tx.execute(
+                "UPDATE outbox_queue SET status = 'DISPATCHED' WHERE id = ?1 AND status = 'PENDING'",
+                [row.id],
+            )? == 0
+            {
+                return Ok::<_, StoreError>(None);
+            }
             let overlaps: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM investigator_queue
                  WHERE tenant_id = ?1 AND store_id = ?2 AND camera_id = ?3 AND track_id = ?4 AND event_id != ?5
-                   AND started_ms <= ?7 + ?8 AND ended_ms >= ?6 - ?8",
+                   AND started_us <= ?7 + ?8 AND ended_us >= ?6 - ?8",
                 params![tenant, item.store_id, item.camera_id, item.track_id, row.event_id, start, end, w],
                 |r| r.get(0),
             )?;
             tx.execute(
                 "INSERT OR IGNORE INTO investigator_queue
-                   (tenant_id, event_id, store_id, camera_id, track_id, started_ms, ended_ms, item_json, seq)
+                   (tenant_id, event_id, store_id, camera_id, track_id, started_us, ended_us, item_json, seq)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     tenant,
@@ -162,14 +200,13 @@ impl Dispatcher {
                     item.track_id,
                     start,
                     end,
-                    serde_json::to_string(item).map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?,
+                    item_json,
                     row.id
                 ],
             )?;
-            tx.execute("UPDATE outbox_queue SET status = 'DISPATCHED' WHERE id = ?1", [row.id])?;
-            Ok::<_, StoreError>(overlaps)
+            Ok(Some(overlaps))
         })?;
-        if overlaps > 0 {
+        if claimed.is_some_and(|n| n > 0) {
             // Still enqueued (a human can judge), but this is the "broken key generation" signal.
             self.metrics.semantic_duplicates_total.inc(&[("tenant_id", tenant), ("store_id", &item.store_id)]);
             warn!(tenant_id = %tenant, store_id = %item.store_id, event_id = %row.event_id,
@@ -178,30 +215,42 @@ impl Dispatcher {
         Ok(())
     }
 
-    fn record_failure(&self, tenant: &str, row: &Pending, reason: &str) -> Result<(), StoreError> {
+    fn record_poison(&self, tenant: &str, row: &Pending, reason: &str) -> Result<(), StoreError> {
         let attempts = row.attempts + 1;
         let dead = attempts >= self.cfg.max_attempts;
-        self.store.db.transaction(|tx| {
-            if dead {
+        let store_id =
+            serde_json::from_str::<IngestRequest>(&row.payload).map(|r| r.bundle.store_id).unwrap_or_default();
+        let changed = self.store.db.transaction(|tx| {
+            let changed = tx.execute(
+                "UPDATE outbox_queue SET attempts = ?2, last_error = ?3,
+                   status = CASE WHEN ?4 THEN 'DEAD' ELSE status END
+                 WHERE id = ?1 AND status = 'PENDING' AND attempts = ?5",
+                params![row.id, attempts, reason, dead, row.attempts],
+            )?;
+            if changed == 1 && dead {
                 tx.execute(
                     "INSERT OR IGNORE INTO dlq (tenant_id, event_id, payload_json, error, attempts, dead_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![tenant, row.event_id, row.payload, reason, attempts, Utc::now().to_rfc3339()],
                 )?;
             }
-            tx.execute(
-                "UPDATE outbox_queue SET attempts = ?2, last_error = ?3,
-                   status = CASE WHEN ?4 THEN 'DEAD' ELSE status END WHERE id = ?1",
-                params![row.id, attempts, reason, dead],
-            )?;
-            Ok::<_, StoreError>(())
+            Ok::<_, StoreError>(changed)
         })?;
+        if changed == 0 {
+            return Ok(()); // another dispatcher handled this attempt
+        }
         if dead {
             self.metrics.dlq_messages_total.inc(&[("tenant_id", tenant)]);
-            error!(tenant_id = %tenant, event_id = %row.event_id, attempt = attempts, error = %reason, "poison pill moved to DLQ");
+            error!(tenant_id = %tenant, store_id = %store_id, event_id = %row.event_id, attempt = attempts,
+                   error = %reason, "poison pill moved to DLQ");
         } else {
-            warn!(tenant_id = %tenant, event_id = %row.event_id, attempt = attempts, error = %reason, "consumer failed, will retry");
+            warn!(tenant_id = %tenant, store_id = %store_id, event_id = %row.event_id, attempt = attempts,
+                  error = %reason, "consumer failed, will retry");
         }
         Ok(())
     }
+}
+
+fn micros(t: &chrono::DateTime<Utc>) -> i64 {
+    t.timestamp_micros()
 }

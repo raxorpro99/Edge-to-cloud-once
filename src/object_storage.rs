@@ -37,9 +37,23 @@ impl ObjectStorage {
         let path = self.path(key)?;
         std::fs::create_dir_all(path.parent().expect("keys always have a parent"))?;
         let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4().simple()));
-        std::fs::write(&tmp, data)?;
+        write_durably(&tmp, data)?;
         std::fs::rename(&tmp, &path)?;
         Ok(self.uri_for(key))
+    }
+
+    /// `(size, sha256 hex)` of a stored object. Real object stores return a checksum on PUT or
+    /// HEAD; here it is computed.
+    pub fn digest(&self, key: &str) -> io::Result<(u64, String)> {
+        use sha2::{Digest, Sha256};
+        let data = self.get(key)?;
+        Ok((data.len() as u64, hex::encode(Sha256::digest(&data))))
+    }
+
+    /// Whether the store itself is reachable. Lets callers tell "object is gone" (permanent)
+    /// from "storage is down" (transient).
+    pub fn is_available(&self) -> bool {
+        self.root.is_dir()
     }
 
     pub fn get(&self, key: &str) -> io::Result<Vec<u8>> {
@@ -57,4 +71,18 @@ impl ObjectStorage {
         }
         Ok(self.root.join(key))
     }
+}
+
+/// Write a file and fsync it, so a later rename never exposes a file whose bytes are still
+/// only in the page cache.
+pub fn write_durably(path: &Path, data: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path)?;
+    f.write_all(data)?;
+    f.sync_all()
+}
+
+/// fsync a directory so a completed rename inside it survives power loss.
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
 }

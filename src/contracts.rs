@@ -40,6 +40,24 @@ pub fn check_id(field: &'static str, v: &str) -> Result<(), ContractError> {
     if ok { Ok(()) } else { fail(field, format!("{v:?} is not a valid id")) }
 }
 
+/// Short free-text labels (incident type, model version) that reach reviewer UIs and logs:
+/// bounded length, same safe charset as ids.
+pub fn check_label(field: &'static str, v: &str) -> Result<(), ContractError> {
+    check_id(field, v)
+}
+
+/// Coerce an arbitrary string into the id charset. The edge applies this to whatever the
+/// camera stack sends, so one misconfigured camera name cannot get a whole incident rejected.
+pub fn sanitize_id(v: &str) -> String {
+    let mut out: String =
+        v.chars().take(64).map(|c| if c.is_ascii_alphanumeric() || "_.:-".contains(c) { c } else { '_' }).collect();
+    if !out.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+        out.insert(0, 'x');
+        out.truncate(64);
+    }
+    out
+}
+
 fn check_unit(field: &'static str, v: f64) -> Result<(), ContractError> {
     if (0.0..=1.0).contains(&v) { Ok(()) } else { fail(field, "must be within [0, 1]") }
 }
@@ -80,6 +98,8 @@ impl Validate for BundleMetadata {
         check_id("store_id", &self.store_id)?;
         check_id("camera_id", &self.camera_id)?;
         check_id("track_id", &self.track_id)?;
+        check_label("incident_type", &self.incident_type)?;
+        check_label("model_version", &self.model_version)?;
         check_unit("max_confidence", self.max_confidence)?;
         if self.frame_count == 0 {
             return fail("frame_count", "must be >= 1");
@@ -140,4 +160,32 @@ pub struct InvestigatorQueueItem {
     pub max_confidence: f64,
     pub clip_uri: String,
     pub enqueued_at: DateTime<Utc>,
+}
+
+/// Periodic edge health report. Store devices sit behind NAT and cannot be scraped, so they
+/// push their own counters and the cloud republishes them on `/metrics`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EdgeHeartbeat {
+    pub schema_version: String,
+    pub tenant_id: String,
+    pub store_id: String,
+    pub agent_version: String,
+    /// Bundles waiting for delivery (PENDING + CLIP_UPLOADED).
+    pub backlog: u64,
+    /// Bundles parked on the device that need a human (REJECTED + LOST).
+    pub quarantined: u64,
+    pub upload_retries_total: u64,
+    pub rejected_total: u64,
+    pub clips_lost_total: u64,
+    pub late_frames_dropped_total: u64,
+    pub sent_at: DateTime<Utc>,
+}
+
+impl Validate for EdgeHeartbeat {
+    fn validate(&self) -> Result<(), ContractError> {
+        check_version(&self.schema_version)?;
+        check_id("tenant_id", &self.tenant_id)?;
+        check_id("store_id", &self.store_id)?;
+        check_label("agent_version", &self.agent_version)
+    }
 }
