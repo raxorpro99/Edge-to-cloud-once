@@ -1,0 +1,9 @@
+/target
+/.data
+*.db
+*.db-wal
+*.db-shm
+*.tmp
+.DS_Store
+.idea/
+.vscode/
